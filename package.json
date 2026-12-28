@@ -7,10 +7,10 @@
   "name": "photo-editor-tauri",
   "private": true,
   "scripts": {
-    "build": "tauri build",
+    "build": "cargo test --manifest-path src-tauri/Cargo.toml && tauri build",
     "dev": "tauri dev",
     "tauri": "tauri"
   },
   "type": "module",
-  "version": "1.0.6"
+  "version": "1.0.7"
 }

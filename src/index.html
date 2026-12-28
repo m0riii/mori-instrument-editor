@@ -94,8 +94,8 @@
       <div class="mode-body">
         <div class="mode-row">
           <span class="mode-label" data-i18n="mode">Mode — حالت ابزار</span>
-          <label class="check"><input type="radio" name="brushMode" checked> <span data-i18n="brushMode">Brush — قلم</span></label>
-          <label class="check"><input type="radio" name="brushMode"> <span data-i18n="eraserMode">Eraser — پاک‌کن</span></label>
+          <label class="check"><input type="radio" name="brushMode" value="brush" checked> <span data-i18n="brushMode">Brush — قلم</span></label>
+          <label class="check"><input type="radio" name="brushMode" value="eraser"> <span data-i18n="eraserMode">Eraser — پاک‌کن</span></label>
         </div>
         <div class="mode-sliders">
           <div class="vslider">
@@ -189,7 +189,7 @@
         <p class="tip" data-i18n="textTip">بعد از افزودن، متن را با ابزار «جابه‌جا» می‌توانید بکشید.</p>
       </details>
 
-      <details>
+      <details id="layersDetails">
         <summary data-i18n="sumLayers">لایه‌ها — Layers</summary>
         <div id="layersList" class="layers-list"><p class="tip" data-i18n="noLayers">هنوز لایه‌ای نیست — متن یا عکس روی هم اضافه کنید.</p></div>
         <div class="row">
@@ -221,7 +221,7 @@
         <div class="hint-card">
           <div class="hint-icon">🖼️</div>
           <h2 data-i18n="dropTitle">عکس را اینجا رها کنید</h2>
-          <p data-i18n="dropText">یا از منوی «فایل»، «باز کردن عکس» را بزنید — JPG ،PNG ،BMP ،GIF</p>
+          <p data-i18n="dropText">یا از منوی «فایل»، «باز کردن عکس» را بزنید — JPG ،PNG ،WebP ،BMP ،GIF</p>
           <p class="hint-note" data-i18n="dropNote">عکس شما از دستگاهتان بیرون نمی‌رود؛ همه‌چیز روی همین کامپیوتر پردازش می‌شود.</p>
         </div>
       </div>
@@ -253,13 +253,28 @@
   <div class="modal-card">
     <div class="about-logo"><svg viewBox="0 0 48 48"><defs><linearGradient id="mlogB" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f6fd0"/><stop offset="1" stop-color="#7b2ff7"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="10" fill="url(#mlogB)"/><path d="M11 36 V12 L24 27 L37 12 V36" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     <h2>Mori Instrument</h2>
-    <p class="about-ver" data-i18n="aboutVer">نسخه ۱٫۰٫۶ • Rust + Tauri</p>
+    <p class="about-ver" data-i18n="aboutVer">نسخه ۱٫۰٫۷ • Rust + Tauri</p>
     <p data-i18n="aboutBy">ساخته شده توسط Mori J</p>
     <p data-i18n="aboutIdea">ایده از برنامه PhotoInstrument</p>
     <p class="about-link">photoinstrument.com</p>
     <button id="aboutClose" class="btn primary" data-i18n="close">بستن</button>
   </div>
 </div>
+
+<!-- پنجره تایید دور ریختن تغییرات هنگام باز کردن عکس جدید -->
+<div id="discardModal" class="modal" hidden>
+  <div class="modal-card">
+    <h2 data-i18n="discardTitle">تغییرات ذخیره نشده</h2>
+    <p data-i18n="discardText">عکس فعلی تغییرات ذخیره‌نشده دارد. بدون ذخیره ادامه شود؟</p>
+    <div class="row save-row">
+      <button id="btnDiscardYes" class="btn primary" data-i18n="discardYes">ادامه بدون ذخیره</button>
+      <button id="btnDiscardNo" class="btn" data-i18n="discardNo">لغو</button>
+    </div>
+  </div>
+</div>
+
+<!-- اعلان کوتاه (مثلاً وقتی لایه فعال عوض می‌شود) -->
+<div id="toast" class="toast" hidden></div>
 
 <!-- پنجره تایید ذخیره هنگام خروج -->
 <div id="saveModal" class="modal" hidden>

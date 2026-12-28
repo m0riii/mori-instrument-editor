@@ -20,10 +20,18 @@ let zoom = 1, hasImage = false;
 let history = [], hIndex = -1;
 let savedHIndex = 0; // اندیس تاریخچه در آخرین ذخیره — برای پرسش ذخیره هنگام خروج
 let originalDataUrl = null, originalImg = null, showingOriginal = false; // عکس اصلی برای دکمه Original
+let currentFilePath = null; // مسیر فایل باز/ذخیره‌شده (در Tauri)
 let isDrawing = false, lastPos = null, strokeSnapshot = null, cloneOffset = null;
+let strokeTarget = null; // لایه فعال و آفست آن که در pointerdown برای کل ضربه قفل می‌شود
 let mousePos = null; // موقعیت نشانگر روی عکس (مختصات تصویر) برای پیش‌نمایش دایره قلم
 let cropRect = null, cropStart = null, textPos = null, dragLayer = null;
 let blurredCache = null, sharpenedCache = null, cacheFor = null;
+let closingInProgress = false; // گارد جلوگیری از حلقهٔ بستن پنجره
+let discardResolver = null; // برای پنجرهٔ تأیید دور ریختن تغییرات
+let dropBusy = false; // جلوگیری از باز کردن هم‌زمان چند فایل با Drag & Drop
+let toastTimer = null;
+const tauriReady = !!(window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function');
+const SAVE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'];
 
 /* ---------- فراخوانی Rust (Tauri) ---------- */
 async function tauriInvoke(cmd, args) {
@@ -34,8 +42,24 @@ async function tauriInvoke(cmd, args) {
 async function hasTauri() {
   try { await tauriInvoke('get_app_info', {}); return true; } catch (e) { return false; }
 }
+function errText(e) { return (e && e.message) ? e.message : String(e || ''); }
+function isTauriUnavailableError(e) { return /Tauri در دسترس نیست/.test(errText(e)); }
+function pathBaseName(p) { return String(p || '').split(/[\\/]/).pop() || ''; }
+function extOfName(name) {
+  const n = String(name || '');
+  const i = n.lastIndexOf('.');
+  return i >= 0 ? n.slice(i + 1).toLowerCase() : '';
+}
 function setMsg(msg) { $('statusMsg').textContent = msg || ''; }
 function setToolLabel(name) { $('statusTool').textContent = t('toolPrefix') + name; }
+function showToast(msg) {
+  const el = $('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+}
 
 /* ---------- زبان برنامه (فارسی / English) ---------- */
 const I18N = {
@@ -72,12 +96,12 @@ const I18N = {
     flatten: '⤵ ادغام همه لایه‌ها', layerOpacity: 'شفافیت لایه فعال',
     width: 'عرض', height: 'ارتفاع',
     batchTip: 'چند عکس انتخاب کنید؛ همه به یک اندازه تبدیل و دانلود می‌شوند.', batchBtn: '📦 انتخاب چند عکس و تبدیل',
-    dropTitle: 'عکس را اینجا رها کنید', dropText: 'یا از منوی «فایل»، «باز کردن عکس» را بزنید — JPG ،PNG ،BMP ،GIF',
+    dropTitle: 'عکس را اینجا رها کنید', dropText: 'یا از منوی «فایل»، «باز کردن عکس» را بزنید — JPG ،PNG ،WebP ،BMP ،GIF',
     dropNote: 'عکس شما از دستگاهتان بیرون نمی‌رود؛ همه‌چیز روی همین کامپیوتر پردازش می‌شود.',
     engine: 'موتور: Rust + Tauri',
     aboutBy: 'ساخته شده توسط Mori J', aboutIdea: 'ایده از برنامه PhotoInstrument', close: 'بستن',
     langTitle: 'زبان برنامه را انتخاب کنید', langSub: 'Choose the app language',
-    aboutVer: 'نسخه ۱٫۰٫۶ • Rust + Tauri',
+    aboutVer: 'نسخه ۱٫۰٫۷ • Rust + Tauri',
     toolPrefix: 'ابزار: ',
     msgOpenFirst: 'اول یک عکس باز کنید', msgUndo: 'واگرد انجام شد', msgRedo: 'از نو انجام شد',
     msgOpened: 'عکس باز شد: ', msgSaved: 'ذخیره شد: ',
@@ -98,6 +122,14 @@ const I18N = {
     msgClonePicked: 'منبع کلون انتخاب شد — حالا روی مقصد بکشید',
     msgBackOriginal: 'به عکس اصلی برگشت', msgCropCancel: 'برش لغو شد', msgFlatten: 'همه لایه‌ها ادغام شد',
     msgLayerAdded: 'لایه عکس اضافه شد', msgDropImage: 'فایل عکس را رها کنید',
+    msgSaveErr: 'خطا در ذخیره: ', msgOpenErr: 'باز کردن عکس ناموفق بود: ',
+    msgDropUnsupported: 'فقط فایل عکس پشتیبانی می‌شود: PNG، JPG، WebP، BMP، GIF',
+    msgDropFailed: 'باز کردن فایل ناموفق بود: ', msgCloseErr: 'بستن پنجره ناموفق بود: ',
+    msgActiveLayer: 'لایه فعال: ',
+    discardTitle: 'تغییرات ذخیره نشده',
+    discardText: 'عکس فعلی تغییرات ذخیره‌نشده دارد. بدون ذخیره ادامه شود؟',
+    discardYes: 'ادامه بدون ذخیره', discardNo: 'لغو',
+    baseLayerName: 'لایه پایه (عکس)', toggleLayer: 'نمایش / پنهان کردن لایه', deleteLayer: 'حذف لایه',
   },
   en: {
     menuFile: 'File', menuEdit: 'Edit', menuView: 'View', menuTools: 'Tools', menuHelp: 'Help',
@@ -132,12 +164,12 @@ const I18N = {
     flatten: '⤵ Flatten All Layers', layerOpacity: 'Active layer opacity',
     width: 'Width', height: 'Height',
     batchTip: 'Pick several photos; all will be resized to one size and downloaded.', batchBtn: '📦 Pick Photos & Convert',
-    dropTitle: 'Drop your photo here', dropText: 'Or use File → Open Image — JPG, PNG, BMP, GIF',
+    dropTitle: 'Drop your photo here', dropText: 'Or use File → Open Image — JPG, PNG, WebP, BMP, GIF',
     dropNote: 'Your photo never leaves your device; everything is processed on this computer.',
     engine: 'Engine: Rust + Tauri',
     aboutBy: 'Made by Mori J', aboutIdea: 'Idea from PhotoInstrument', close: 'Close',
     langTitle: 'Choose the app language', langSub: 'زبان برنامه را انتخاب کنید',
-    aboutVer: 'Version 1.0.6 • Rust + Tauri',
+    aboutVer: 'Version 1.0.7 • Rust + Tauri',
     toolPrefix: 'Tool: ',
     msgOpenFirst: 'Open a photo first', msgUndo: 'Undone', msgRedo: 'Redone',
     msgOpened: 'Photo opened: ', msgSaved: 'Saved: ',
@@ -158,6 +190,14 @@ const I18N = {
     msgClonePicked: 'Clone source picked — now paint on the target',
     msgBackOriginal: 'Back to the original photo', msgCropCancel: 'Crop cancelled', msgFlatten: 'All layers flattened',
     msgLayerAdded: 'Image layer added', msgDropImage: 'Drop an image file',
+    msgSaveErr: 'Save error: ', msgOpenErr: 'Could not open image: ',
+    msgDropUnsupported: 'Only image files are supported: PNG, JPG, WebP, BMP, GIF',
+    msgDropFailed: 'Could not open file: ', msgCloseErr: 'Close error: ',
+    msgActiveLayer: 'Active layer: ',
+    discardTitle: 'Unsaved changes',
+    discardText: 'The current photo has unsaved changes. Continue without saving?',
+    discardYes: 'Continue without saving', discardNo: 'Cancel',
+    baseLayerName: 'Base layer (photo)', toggleLayer: 'Show / hide layer', deleteLayer: 'Delete layer',
   },
 };
 let currentLang = 'fa';
@@ -210,8 +250,13 @@ function snapshot() {
 }
 function pushHistory() {
   history = history.slice(0, hIndex + 1);
+  // اگر حالت ذخیره‌شده در شاخهٔ Redoِ دورریخته بود، دیگر در تاریخچه نیست
+  if (savedHIndex > hIndex) savedHIndex = -1;
   history.push(snapshot());
-  if (history.length > 25) history.shift();
+  if (history.length > 25) {
+    history.shift();
+    savedHIndex = Math.max(-1, savedHIndex - 1);
+  }
   hIndex = history.length - 1;
   updateUndoButtons();
   updateThumbs();
@@ -238,7 +283,11 @@ async function restoreSnapshot(snap) {
       opacity: l.opacity, x: l.x, y: l.y });
   }
   activeLayerId = 'base';
+  strokeTarget = null;
+  clearPreviewFilter();
   renderLayersList(); render();
+  syncSizeFields();
+  updateThumbs();
 }
 async function undo() {
   if (hIndex <= 0) return;
@@ -268,8 +317,13 @@ function render() {
   emptyHint.style.display = 'none';
   const dw = Math.max(1, Math.round(work.width * zoom));
   const dh = Math.max(1, Math.round(work.height * zoom));
-  mainCanvas.width = dw; mainCanvas.height = dh;
-  overlay.width = dw; overlay.height = dh;
+  // فقط وقتی ابعاد واقعاً عوض شده، backing store را ری‌الوکیت کن (جلوگیری از لگ pointermove)
+  if (mainCanvas.width !== dw || mainCanvas.height !== dh) {
+    mainCanvas.width = dw; mainCanvas.height = dh;
+  }
+  if (overlay.width !== dw || overlay.height !== dh) {
+    overlay.width = dw; overlay.height = dh;
+  }
   mainCanvas.style.width = dw + 'px'; mainCanvas.style.height = dh + 'px';
   overlay.style.width = dw + 'px'; overlay.style.height = dh + 'px';
   mctx.clearRect(0, 0, dw, dh);
@@ -286,7 +340,16 @@ function render() {
   const tbz = $('tbZoom'); if (tbz) tbz.textContent = Math.round(zoom * 100) + '%';
   $('statusSize').textContent = work.width + ' × ' + work.height + ' ' + (currentLang === 'fa' ? 'پیکسل' : 'px') +
     (layers.length ? ' • ' + layers.length + ' ' + (currentLang === 'fa' ? 'لایه' : 'layers') : '');
+  syncSizeFields();
 }
+// فیلدهای «عرض/ارتفاع جدید» را با ابعاد فعلی هم‌گام کن (مگر فیلدی فوکوس داشته باشد)
+function syncSizeFields() {
+  if (!hasImage) return;
+  const wEl = $('resizeW'), hEl = $('resizeH');
+  if (wEl && document.activeElement !== wEl) wEl.value = work.width;
+  if (hEl && document.activeElement !== hEl) hEl.value = work.height;
+}
+function clearPreviewFilter() { mainCanvas.style.filter = 'none'; }
 function setZoom(z, fit) {
   if (!hasImage) return;
   zoom = fit ? fitZoom() : Math.min(3, Math.max(0.1, z));
@@ -313,7 +376,7 @@ function flattenIntoBase() {
 }
 
 /* ---------- باز کردن / ذخیره ---------- */
-async function loadFromDataURL(dataUrl, name) {
+async function loadFromDataURL(dataUrl, name, path) {
   const img = await loadImage(dataUrl);
   work.width = img.width; work.height = img.height;
   wctx.clearRect(0, 0, work.width, work.height);
@@ -321,7 +384,10 @@ async function loadFromDataURL(dataUrl, name) {
   layers = []; activeLayerId = 'base';
   hasImage = true;
   currentFileName = name || 'edited.png';
-  $('resizeW').value = img.width; $('resizeH').value = img.height;
+  currentFilePath = path || null;
+  strokeTarget = null;
+  mainCanvas.style.filter = 'none';
+  syncSizeFields();
   history = []; hIndex = -1;
   pushHistory();
   savedHIndex = hIndex;
@@ -332,24 +398,34 @@ async function loadFromDataURL(dataUrl, name) {
 }
 async function openViaTauri() {
   const path = await tauriInvoke('open_image_dialog', {});
-  if (!path) return 'cancelled'; // کاربر دیالوگ را بست؛ فایل‌پیِکر مرورگر باز نشود
+  if (!path) return 'cancelled'; // کاربر دیالوگ را بست؛ فایل‌پی‌کر مرورگر باز نشود
   const dataUrl = await tauriInvoke('read_image_as_data_url', { path });
-  const name = path.split(/[\\/]/).pop() || 'edited.png';
-  await loadFromDataURL(dataUrl, name);
+  const name = pathBaseName(path) || 'edited.png';
+  await loadFromDataURL(dataUrl, name, path);
   return true;
 }
 function openViaFileInput() { $('fileInput').click(); }
 async function openImage() {
-  try {
-    const r = await openViaTauri();
-    if (r === true || r === 'cancelled') return; // در Tauri هستیم؛ لغو یعنی هیچ‌کاری نکن
-  } catch (e) { /* Tauri نیست؛ به ورودی فایل برمی‌گردیم */ }
-  openViaFileInput();
+  if (tauriReady) {
+    if (!(await confirmDiscardIfDirty())) return;
+    try {
+      await openViaTauri();
+    } catch (e) {
+      if (!isTauriUnavailableError(e)) setMsg(t('msgOpenErr') + errText(e));
+    }
+    return;
+  }
+  openViaFileInput(); // در مرورگر، پس از انتخاب فایل در onchange از تغییرات ذخیره‌نشده می‌پرسیم
 }
+// خروجی ترکیب‌شده — در Tauri همیشه PNG بی‌اتلاف به Rust فرستاده می‌شود
 function compositeDataURL(format) {
   const flat = flattenToCanvas();
-  if (format === 'jpg' || format === 'jpeg') return flat.toDataURL('image/jpeg', 0.92);
-  if (format === 'bmp') return flat.toDataURL('image/png'); // BMP در مرورگر encoder ندارد؛ PNG ذخیره می‌شود
+  if (format === 'jpg' || format === 'jpeg') return flat.toDataURL('image/jpeg', 0.95);
+  if (format === 'webp') {
+    const url = flat.toDataURL('image/webp', 0.95);
+    return url.startsWith('data:image/webp') ? url : flat.toDataURL('image/png');
+  }
+  if (format === 'bmp' || format === 'gif') return flat.toDataURL('image/png'); // در مرورگر encoder ندارد
   return flat.toDataURL('image/png');
 }
 function downloadDataURL(dataUrl, filename) {
@@ -358,37 +434,63 @@ function downloadDataURL(dataUrl, filename) {
   document.body.appendChild(a); a.click(); a.remove();
 }
 function baseName(name) { return name.replace(/\.[^.]+$/, '') || 'edited'; }
+function defaultSaveName() {
+  const name = currentFileName || 'edited.png';
+  const base = baseName(name);
+  let ext = extOfName(name);
+  if (!SAVE_EXTS.includes(ext)) ext = 'png';
+  if (ext === 'jpeg') ext = 'jpg';
+  return base + '.' + ext;
+}
+// نوشتن واقعی فایل با کدگذاری Rust؛ فقط بعد از موفقیت وضعیت ذخیره به‌روز می‌شود
+async function writeImageToPath(path) {
+  const revision = hIndex; // نسخهٔ تغییرات را قبل از await ثبت کن تا ویرایش‌های هم‌زمان گم نشوند
+  const flatPng = flattenToCanvas().toDataURL('image/png');
+  const finalPath = await tauriInvoke('save_image_file', { path, dataUrl: flatPng });
+  currentFilePath = finalPath;
+  currentFileName = pathBaseName(finalPath) || currentFileName;
+  savedHIndex = revision;
+  setMsg(t('msgSaved') + finalPath);
+  return true;
+}
 async function saveAs() {
   if (!hasImage) { setMsg(t('msgOpenFirst')); return false; }
-  const format = (currentFileName.split('.').pop() || 'png').toLowerCase();
-  let dataUrl = compositeDataURL(format);
-  const outName = baseName(currentFileName) + '.' + (format === 'jpeg' ? 'jpg' : format);
-  try {
-    if (format === 'gif' || format === 'bmp') {
-      // تبدیل واقعی فرمت با Rust (image crate) — قبلاً PNG با پسوند bmp ذخیره می‌شد
-      dataUrl = await tauriInvoke('convert_image_format', { dataUrl, format });
+  const revision = hIndex;
+  if (tauriReady) {
+    let path;
+    try {
+      path = await tauriInvoke('save_image_dialog', { defaultName: defaultSaveName() });
+    } catch (e) {
+      setMsg(t('msgSaveErr') + errText(e));
+      return false;
     }
-    const path = await tauriInvoke('save_image_dialog', { defaultName: outName });
     if (!path) return false;
-    await tauriInvoke('save_image_data_url', { path, dataUrl });
-    setMsg(t('msgSaved') + path);
-    savedHIndex = hIndex;
-    return true;
-  } catch (e) {
-    if (format === 'bmp' || format === 'gif') {
-      // در پیش‌نمایش مرورگر encoder برای BMP/GIF نیست؛ PNG ذخیره می‌شود
-      downloadDataURL(dataUrl, baseName(currentFileName) + '.png');
-      setMsg(t('msgBmpGif'));
-    } else {
-      downloadDataURL(dataUrl, outName);
-      setMsg(t('msgDownloaded') + outName);
+    try {
+      return await writeImageToPath(path);
+    } catch (e) {
+      setMsg(t('msgSaveErr') + errText(e));
+      return false;
     }
-    savedHIndex = hIndex;
-    return true;
   }
+  // پیش‌نمایش مرورگر (بدون Tauri): دانلود مستقیم
+  const name = defaultSaveName();
+  const ext = extOfName(name);
+  if (ext === 'bmp' || ext === 'gif') {
+    downloadDataURL(flattenToCanvas().toDataURL('image/png'), baseName(name) + '.png');
+    setMsg(t('msgBmpGif'));
+  } else {
+    downloadDataURL(compositeDataURL(ext), name);
+    setMsg(t('msgDownloaded') + name);
+  }
+  savedHIndex = revision;
+  return true;
 }
 async function saveQuick() {
   if (!hasImage) { setMsg(t('msgOpenFirst')); return false; }
+  if (tauriReady && currentFilePath) {
+    try { return await writeImageToPath(currentFilePath); }
+    catch (e) { setMsg(t('msgSaveErr') + errText(e)); return false; }
+  }
   return await saveAs();
 }
 
@@ -407,6 +509,7 @@ function updateThumbs() {
 function showOriginal() {
   if (!hasImage || !originalImg || showingOriginal) return;
   showingOriginal = true;
+  clearPreviewFilter();
   const dw = mainCanvas.width, dh = mainCanvas.height;
   mctx.clearRect(0, 0, dw, dh);
   mctx.imageSmoothingQuality = 'high';
@@ -424,10 +527,28 @@ function hideOriginal() {
 
 /* ---------- پرسش ذخیره هنگام خروج ---------- */
 function isDirty() { return hasImage && hIndex !== savedHIndex; }
-function closeAppWindow() {
-  tauriInvoke('close_window', {}).catch(() => { /* در مرورگر پنجره‌ای برای بستن نیست */ });
+// پنجرهٔ تأیید دور ریختن تغییرات (برای Open / Drop وقتی تغییر ذخیره‌نشده هست)
+function confirmDiscardIfDirty() {
+  if (!isDirty()) return Promise.resolve(true);
+  return new Promise((resolve) => { discardResolver = resolve; $('discardModal').hidden = false; });
+}
+function resolveDiscard(ok) {
+  $('discardModal').hidden = true;
+  if (discardResolver) { const r = discardResolver; discardResolver = null; r(ok); }
+}
+async function closeAppWindow() {
+  closingInProgress = true; // قبل از اولین await
+  try {
+    await tauriInvoke('close_window', {});
+    // پنجره در حال destroy شدن است؛ گارد باز می‌ماند تا پیام تکراری نیاید
+  } catch (e) {
+    closingInProgress = false; // اگر destroy شکست خورد، کاربر گیر نکند
+    if (!isTauriUnavailableError(e)) setMsg(t('msgCloseErr') + errText(e));
+  }
 }
 function requestClose() {
+  if (closingInProgress) return;
+  closingInProgress = true; // قبل از هر await / نمایش مودال
   if (!isDirty()) { closeAppWindow(); return; }
   $('saveModal').hidden = false;
 }
@@ -438,38 +559,72 @@ function addLayer(name, type, canvas, x, y) {
   const l = { id: 'l' + (++layerSeq) + '_' + Date.now(), name, type,
     canvas, visible: true, opacity: 1, x: x || 0, y: y || 0 };
   layers.push(l); activeLayerId = l.id;
+  const ld = $('layersDetails'); if (ld) ld.open = true; // پنل لایه‌ها باز شود تا کاربر لایه فعال را ببیند
   renderLayersList(); render();
+  showToast(t('msgActiveLayer') + name);
   return l;
 }
 function activeTarget() {
-  if (activeLayerId === 'base') return { ctx: wctx, canvas: work };
+  if (activeLayerId === 'base') return { ctx: wctx, canvas: work, ox: 0, oy: 0, layer: null };
   const l = layers.find(x => x.id === activeLayerId);
-  return l ? { ctx: l.canvas.getContext('2d'), canvas: l.canvas } : { ctx: wctx, canvas: work };
+  if (l) return { ctx: l.canvas.getContext('2d'), canvas: l.canvas, ox: l.x || 0, oy: l.y || 0, layer: l };
+  return { ctx: wctx, canvas: work, ox: 0, oy: 0, layer: null };
+}
+// هدف قلمی که در pointerdown قفل شده (لایه + آفست آن)؛ تا پایان ضربه ثابت می‌ماند
+function currentBrushTarget() { return strokeTarget || activeTarget(); }
+function toLayerPoint(p, t) {
+  const ox = (t && t.ox) || 0, oy = (t && t.oy) || 0;
+  return { x: p.x - ox, y: p.y - oy };
+}
+function isEraserMode() {
+  const el = document.querySelector('input[name="brushMode"]:checked');
+  return !!el && el.value === 'eraser';
 }
 function renderLayersList() {
   const box = $('layersList');
   box.innerHTML = '';
-  const mk = (name, id, extra) => {
+  const mk = (name, id) => {
     const d = document.createElement('div');
     d.className = 'layer-item' + (activeLayerId === id ? ' active' : '');
     d.innerHTML = '<span class="nm"></span>';
     d.querySelector('.nm').textContent = name;
-    d.onclick = () => { activeLayerId = id; renderLayersList(); render(); };
-    if (extra) {
-      const b = document.createElement('button'); b.textContent = extra.label; b.title = extra.title;
-      b.onclick = (e) => { e.stopPropagation(); extra.fn(); };
-      d.appendChild(b);
-    }
+    d.onclick = () => {
+      activeLayerId = id;
+      const al = id === 'base' ? null : layers.find(x => x.id === id);
+      const op = Math.round(((al && al.opacity) || 1) * 100);
+      const slider = $('layerOpacity');
+      if (slider) slider.value = op;
+      if ($('layerOpacityVal')) $('layerOpacityVal').textContent = pct(op);
+      renderLayersList(); render();
+    };
     box.appendChild(d);
+    return d;
   };
-  mk('🖼️ لایه پایه (عکس)', 'base');
-  layers.forEach(l => mk((l.visible ? '👁 ' : '🚫 ') + l.name, l.id, {
-    label: '✕', title: 'حذف لایه',
-    fn: () => { layers = layers.filter(x => x.id !== l.id); activeLayerId = 'base'; pushHistory(); renderLayersList(); render(); },
-  }));
+  mk('🖼️ ' + t('baseLayerName'), 'base');
+  layers.forEach(l => {
+    const d = mk(l.name, l.id);
+    // چشم 👁 نمایش/پنهان کردن لایه (لایه‌های نامرئی در render و خروجی ترکیب نمی‌شوند)
+    const eye = document.createElement('button');
+    eye.textContent = l.visible ? '👁' : '🚫';
+    eye.title = t('toggleLayer');
+    eye.onclick = (e) => {
+      e.stopPropagation();
+      l.visible = !l.visible;
+      pushHistory(); renderLayersList(); render();
+    };
+    const del = document.createElement('button');
+    del.textContent = '✕'; del.title = t('deleteLayer');
+    del.onclick = (e) => {
+      e.stopPropagation();
+      layers = layers.filter(x => x.id !== l.id);
+      activeLayerId = 'base';
+      pushHistory(); renderLayersList(); render();
+    };
+    d.appendChild(eye); d.appendChild(del);
+  });
   if (!layers.length) {
     const p = document.createElement('p'); p.className = 'tip';
-    p.textContent = 'هنوز لایه‌ای نیست — متن یا عکس روی هم اضافه کنید.';
+    p.textContent = t('noLayers');
     box.appendChild(p);
   }
 }
@@ -492,16 +647,19 @@ function softMaskCanvas(r) {
 }
 function paintFrom(sourceCanvas, srcPos, dstPos, alpha) {
   // srcPos: مرکز ناحیه منبع؛ dstPos: مرکز ناحیه مقصد (برای کلون متفاوت‌اند)
+  // هر دو در فضای تصویر هستند و به فضای لایه فعال (با کسر آفست لایه) تبدیل می‌شوند
   if (dstPos === undefined) { dstPos = srcPos; }
-  const t = activeTarget();
+  const t = currentBrushTarget();
+  const sp = toLayerPoint(srcPos, t);
+  const dp = toLayerPoint(dstPos, t);
   const r = brushSize / 2;
   const tmp = document.createElement('canvas');
   tmp.width = tmp.height = Math.ceil(r * 2);
   const tctx = tmp.getContext('2d');
-  tctx.drawImage(sourceCanvas, srcPos.x - r, srcPos.y - r, r * 2, r * 2, 0, 0, r * 2, r * 2);
+  tctx.drawImage(sourceCanvas, sp.x - r, sp.y - r, r * 2, r * 2, 0, 0, r * 2, r * 2);
   tctx.globalCompositeOperation = 'destination-in';
   tctx.drawImage(softMaskCanvas(r), 0, 0);
-  t.ctx.save(); t.ctx.globalAlpha = alpha; t.ctx.drawImage(tmp, dstPos.x - r, dstPos.y - r); t.ctx.restore();
+  t.ctx.save(); t.ctx.globalAlpha = alpha; t.ctx.drawImage(tmp, dp.x - r, dp.y - r); t.ctx.restore();
 }
 function blurredCopyOf(canvas, blurPx) {
   const c = document.createElement('canvas');
@@ -520,7 +678,7 @@ function sharpenedCopyOf(canvas) {
   return c;
 }
 function ensureDerived() {
-  const t = activeTarget();
+  const t = currentBrushTarget();
   const key = t.canvas.width + 'x' + t.canvas.height + ':' + (t.canvas === work ? 'b' : activeLayerId);
   if (cacheFor === key && blurredCache) return;
   cacheFor = key;
@@ -529,9 +687,25 @@ function ensureDerived() {
 }
 function paintBrushStroke(pos, prev) {
   const a = brushStrength / 100;
-  const t = activeTarget();
+  const t = currentBrushTarget();
   const r = brushSize / 2;
   const pts = prev ? interpolate(prev, pos, Math.max(1, r / 3)) : [pos];
+  if (isEraserMode()) {
+    // حالت پاک‌کن: روی لایه فعال با destination-out محو می‌کند
+    for (const p of pts) {
+      const lp = toLayerPoint(p, t);
+      t.ctx.save();
+      t.ctx.globalCompositeOperation = 'destination-out';
+      const g = t.ctx.createRadialGradient(lp.x, lp.y, 0, lp.x, lp.y, r);
+      g.addColorStop(0, 'rgba(0,0,0,' + a + ')');
+      g.addColorStop(0.7, 'rgba(0,0,0,' + (a * 0.9) + ')');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      t.ctx.fillStyle = g;
+      t.ctx.beginPath(); t.ctx.arc(lp.x, lp.y, r, 0, Math.PI * 2); t.ctx.fill();
+      t.ctx.restore();
+    }
+    return;
+  }
   for (const p of pts) {
     if (currentTool === 'skin' || currentTool === 'blurBrush') {
       ensureDerived();
@@ -549,21 +723,23 @@ function paintBrushStroke(pos, prev) {
     } else if (currentTool === 'smudge') {
       smudgeAt(p, prev || p);
     } else if (currentTool === 'dodge' || currentTool === 'burn') {
-      const g = t.ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r);
+      const lp = toLayerPoint(p, t);
+      const g = t.ctx.createRadialGradient(lp.x, lp.y, 0, lp.x, lp.y, r);
       const col = currentTool === 'dodge' ? '255,255,255' : '0,0,0';
       g.addColorStop(0, 'rgba(' + col + ',' + (a * 0.55) + ')');
       g.addColorStop(1, 'rgba(' + col + ',0)');
       t.ctx.save(); t.ctx.globalCompositeOperation = 'soft-light';
       t.ctx.fillStyle = g;
-      t.ctx.beginPath(); t.ctx.arc(p.x, p.y, r, 0, Math.PI * 2); t.ctx.fill();
+      t.ctx.beginPath(); t.ctx.arc(lp.x, lp.y, r, 0, Math.PI * 2); t.ctx.fill();
       t.ctx.restore();
     } else if (currentTool === 'colorize') {
-      const g = t.ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r);
+      const lp = toLayerPoint(p, t);
+      const g = t.ctx.createRadialGradient(lp.x, lp.y, 0, lp.x, lp.y, r);
       g.addColorStop(0, hexA(brushColor, a * 0.8));
       g.addColorStop(1, hexA(brushColor, 0));
       t.ctx.save(); t.ctx.globalCompositeOperation = 'color';
       t.ctx.fillStyle = g;
-      t.ctx.beginPath(); t.ctx.arc(p.x, p.y, r, 0, Math.PI * 2); t.ctx.fill();
+      t.ctx.beginPath(); t.ctx.arc(lp.x, lp.y, r, 0, Math.PI * 2); t.ctx.fill();
       t.ctx.restore();
     } else if (currentTool === 'whiten') {
       whitenAt(p);
@@ -583,16 +759,17 @@ function hexA(hex, alpha) {
 }
 function whitenAt(pos) {
   // سفید کردن دندان / روشن کردن چشم (Whiten — مثل Facetune): کم‌رنگ + روشن به سمت سفید
-  const t = activeTarget();
+  const t = currentBrushTarget();
+  const lp = toLayerPoint(pos, t);
   const r = brushSize / 2;
-  const x0 = Math.max(0, Math.floor(pos.x - r)), y0 = Math.max(0, Math.floor(pos.y - r));
-  const x1 = Math.min(t.canvas.width, Math.ceil(pos.x + r)), y1 = Math.min(t.canvas.height, Math.ceil(pos.y + r));
+  const x0 = Math.max(0, Math.floor(lp.x - r)), y0 = Math.max(0, Math.floor(lp.y - r));
+  const x1 = Math.min(t.canvas.width, Math.ceil(lp.x + r)), y1 = Math.min(t.canvas.height, Math.ceil(lp.y + r));
   if (x1 <= x0 || y1 <= y0) return;
   const im = t.ctx.getImageData(x0, y0, x1 - x0, y1 - y0);
   const d = im.data, a = brushStrength / 100;
   for (let y = y0; y < y1; y++) {
     for (let x = x0; x < x1; x++) {
-      const dist = Math.hypot(x - pos.x, y - pos.y) / r;
+      const dist = Math.hypot(x - lp.x, y - lp.y) / r;
       if (dist > 1) continue;
       const wgt = (1 - dist * dist) * a * 0.5;
       const i = ((y - y0) * (x1 - x0) + (x - x0)) * 4;
@@ -607,9 +784,10 @@ function whitenAt(pos) {
   t.ctx.putImageData(im, x0, y0);
 }
 function healAt(pos, scale) {
-  const t = activeTarget();
+  const t = currentBrushTarget();
+  const lp = toLayerPoint(pos, t);
   const r = (brushSize / 2) * scale;
-  const src = { x: pos.x + r * 1.4, y: pos.y - r * 0.8 };
+  const src = { x: lp.x + r * 1.4, y: lp.y - r * 0.8 };
   const srcCanvas = strokeSnapshot || t.canvas;
   const tmp = document.createElement('canvas');
   tmp.width = tmp.height = Math.ceil(r * 2);
@@ -619,45 +797,48 @@ function healAt(pos, scale) {
   tctx.drawImage(tmp, 0, 0);
   tctx.globalCompositeOperation = 'destination-in';
   tctx.drawImage(softMaskCanvas(r), 0, 0);
-  t.ctx.save(); t.ctx.globalAlpha = 0.9; t.ctx.drawImage(tmp, pos.x - r, pos.y - r); t.ctx.restore();
+  t.ctx.save(); t.ctx.globalAlpha = 0.9; t.ctx.drawImage(tmp, lp.x - r, lp.y - r); t.ctx.restore();
 }
 function smudgeAt(pos, prev) {
-  const t = activeTarget();
+  const t = currentBrushTarget();
   const r = brushSize / 2;
-  const dx = pos.x - prev.x, dy = pos.y - prev.y;
+  const lp = toLayerPoint(pos, t), lprev = toLayerPoint(prev, t);
+  const dx = lp.x - lprev.x, dy = lp.y - lprev.y;
   if (!dx && !dy) return;
   const src = strokeSnapshot || t.canvas;
   const tmp = document.createElement('canvas');
   tmp.width = tmp.height = Math.ceil(r * 2);
   const tctx = tmp.getContext('2d');
-  tctx.drawImage(src, pos.x - r - dx * 0.6, pos.y - r - dy * 0.6, r * 2, r * 2, 0, 0, r * 2, r * 2);
+  tctx.drawImage(src, lp.x - r - dx * 0.6, lp.y - r - dy * 0.6, r * 2, r * 2, 0, 0, r * 2, r * 2);
   tctx.globalCompositeOperation = 'destination-in';
   tctx.drawImage(softMaskCanvas(r), 0, 0);
   t.ctx.save(); t.ctx.globalAlpha = (brushStrength / 100) * 0.7;
-  t.ctx.drawImage(tmp, pos.x - r, pos.y - r); t.ctx.restore();
+  t.ctx.drawImage(tmp, lp.x - r, lp.y - r); t.ctx.restore();
 }
 function liquifyAt(pos, prev) {
-  const t = activeTarget();
+  const t = currentBrushTarget();
   const r = brushSize / 2;
-  const dx = (pos.x - prev.x) * 0.6, dy = (pos.y - prev.y) * 0.6;
+  const lp = toLayerPoint(pos, t), lprev = toLayerPoint(prev, t);
+  const dx = (lp.x - lprev.x) * 0.6, dy = (lp.y - lprev.y) * 0.6;
   if (!dx && !dy) return;
   const src = strokeSnapshot || t.canvas;
   const tmp = document.createElement('canvas');
   tmp.width = tmp.height = Math.ceil(r * 2);
   const tctx = tmp.getContext('2d');
-  tctx.drawImage(src, pos.x - r, pos.y - r, r * 2, r * 2, 0, 0, r * 2, r * 2);
+  tctx.drawImage(src, lp.x - r, lp.y - r, r * 2, r * 2, 0, 0, r * 2, r * 2);
   tctx.globalCompositeOperation = 'destination-in';
   tctx.drawImage(softMaskCanvas(r), 0, 0);
   // ناحیه را با محتوای اصلی پر می‌کنیم تا حفره نماند، بعد نسخه جابه‌جا را می‌کشیم
   t.ctx.save();
-  t.ctx.drawImage(tmp, pos.x - r + dx, pos.y - r + dy);
+  t.ctx.drawImage(tmp, lp.x - r + dx, lp.y - r + dy);
   t.ctx.restore();
   blurredCache = null; sharpenedCache = null; cacheFor = null;
 }
 function redeyeAt(pos) {
-  const t = activeTarget();
+  const t = currentBrushTarget();
+  const lp = toLayerPoint(pos, t);
   const r = brushSize / 2;
-  const x0 = Math.max(0, Math.floor(pos.x - r)), y0 = Math.max(0, Math.floor(pos.y - r));
+  const x0 = Math.max(0, Math.floor(lp.x - r)), y0 = Math.max(0, Math.floor(lp.y - r));
   const w = Math.min(t.canvas.width - x0, Math.ceil(r * 2)), h = Math.min(t.canvas.height - y0, Math.ceil(r * 2));
   if (w <= 0 || h <= 0) return;
   const img = t.ctx.getImageData(x0, y0, w, h);
@@ -692,7 +873,8 @@ function drawOverlay() {
     octx.save();
     octx.font = $('textSize').value + 'px ' + $('textFont').value;
     octx.fillStyle = $('textColor').value;
-    octx.globalAlpha = 0.85;
+    octx.textBaseline = 'top'; // مثل applyTextLayer تا متن دقیقاً همان‌جا بنشیند
+    octx.globalAlpha = 1;
     octx.fillText($('textInput').value || '', textPos.x * zoom, textPos.y * zoom);
     octx.restore();
   }
@@ -714,6 +896,7 @@ function drawOverlay() {
 }
 function applyCrop() {
   if (!cropRect || cropRect.w < 4 || cropRect.h < 4) { setMsg(t('msgCropFirst')); return; }
+  clearPreviewFilter(); strokeTarget = null;
   const x = Math.max(0, Math.round(cropRect.x)), y = Math.max(0, Math.round(cropRect.y));
   const w = Math.min(work.width - x, Math.round(cropRect.w)), h = Math.min(work.height - y, Math.round(cropRect.h));
   const nc = document.createElement('canvas'); nc.width = w; nc.height = h;
@@ -774,8 +957,8 @@ function updateAdjustLabels() {
 function resetAdjustSliders() {
   ['adjBright', 'adjContrast', 'adjSat', 'adjWarm', 'adjBlur', 'adjSharp'].forEach(id => { $(id).value = 0; });
   if ($('adjHue')) $('adjHue').value = 0;
-  mainCanvas.style.filter = '';
   updateAdjustLabels();
+  mainCanvas.style.filter = 'none';
 }
 function jsAdjustPixels(dataUrl, v) {
   return loadImage(dataUrl).then(img => {
@@ -845,6 +1028,7 @@ async function loadFromDataURLKeepHistory(dataUrl) {
 }
 async function applyLevels() {
   if (!hasImage) return;
+  clearPreviewFilter();
   const black = +$('lvlBlack').value, white = +$('lvlWhite').value;
   if (white <= black) { setMsg(t('msgLevelsErr')); return; }
   const flat = flattenToCanvas();
@@ -865,6 +1049,7 @@ async function applyLevels() {
 }
 async function applyGlow() {
   if (!hasImage) return;
+  clearPreviewFilter();
   const amt = +$('glowAmt').value;
   if (amt <= 0) { setMsg(t('msgGlowMore')); return; }
   flattenIntoBase();
@@ -875,6 +1060,7 @@ async function applyGlow() {
 }
 async function applyDenoise() {
   if (!hasImage) return;
+  clearPreviewFilter();
   setMsg(t('msgDenoising'));
   try {
     const flat = flattenToCanvas().toDataURL('image/png');
@@ -889,6 +1075,7 @@ async function applyDenoise() {
 async function applyAutoRetouch() {
   // روتوش خودکار با یک کلیک (مثل Facetune Enhance) — با Rust
   if (!hasImage) { setMsg(t('msgOpenFirst')); return; }
+  clearPreviewFilter();
   setMsg(t('msgRetouching'));
   try {
     const flat = flattenToCanvas().toDataURL('image/png');
@@ -904,6 +1091,7 @@ async function applyAutoRetouch() {
 }
 async function applyFilter(name) {
   if (!hasImage) { setMsg(t('msgOpenFirst')); return; }
+  clearPreviewFilter();
   const flat = flattenToCanvas();
   const ctx = flat.getContext('2d', { willReadFrequently: true });
   if (name === 'original') { setMsg(t('msgFilterOrig')); return; }
@@ -941,6 +1129,7 @@ async function applyFilter(name) {
 /* ---------- چرخش / چرخاندن / اندازه ---------- */
 function rotateSafe(dir) {
   if (!hasImage) return;
+  clearPreviewFilter(); strokeTarget = null;
   const src = flattenToCanvas();
   const w = src.width, h = src.height;
   const nc = document.createElement('canvas'); nc.width = h; nc.height = w;
@@ -955,6 +1144,7 @@ function rotateSafe(dir) {
 }
 function flip(horizontal) {
   if (!hasImage) return;
+  clearPreviewFilter(); strokeTarget = null;
   const src = flattenToCanvas();
   const nc = document.createElement('canvas'); nc.width = src.width; nc.height = src.height;
   const ctx = nc.getContext('2d');
@@ -967,6 +1157,7 @@ function flip(horizontal) {
 }
 async function resizeCurrent() {
   if (!hasImage) return;
+  clearPreviewFilter(); strokeTarget = null;
   const w = parseInt($('resizeW').value, 10), h = parseInt($('resizeH').value, 10);
   if (!w || !h) { setMsg(t('msgEnterWH')); return; }
   setMsg(t('msgResizing'));
@@ -1025,7 +1216,7 @@ async function batchResize() {
 /* ---------- رویدادهای ماوس روی بوم ---------- */
 let pendingCloneSource = null;
 function snapshotTarget() {
-  const t = activeTarget();
+  const t = currentBrushTarget();
   const c = document.createElement('canvas');
   c.width = t.canvas.width; c.height = t.canvas.height;
   c.getContext('2d').drawImage(t.canvas, 0, 0);
@@ -1041,7 +1232,12 @@ mainCanvas.addEventListener('pointerdown', (e) => {
     drawOverlay(); return;
   }
   if (currentTool === 'text') { textPos = pos; drawOverlay(); setMsg(t('msgTextHere')); return; }
-  if (currentTool === 'redeye') { redeyeAt(pos); pushHistory(); render(); return; }
+  if (currentTool === 'redeye') {
+    strokeTarget = activeTarget();
+    redeyeAt(pos);
+    strokeTarget = null;
+    pushHistory(); render(); return;
+  }
   if (currentTool === 'move') {
     const l = layers.find(x => x.id === activeLayerId);
     if (l) { dragLayer = { layer: l, start: pos, origX: l.x, origY: l.y }; }
@@ -1057,6 +1253,7 @@ mainCanvas.addEventListener('pointerdown', (e) => {
       cloneOffset = { dx: pendingCloneSource.x - pos.x, dy: pendingCloneSource.y - pos.y };
       pendingCloneSource = null;
     }
+    strokeTarget = activeTarget(); // لایه فعال و آفست آن برای کل این ضربه قفل می‌شود
     isDrawing = true; lastPos = pos;
     strokeSnapshot = snapshotTarget();
     blurredCache = null; sharpenedCache = null; cacheFor = null;
@@ -1091,13 +1288,16 @@ mainCanvas.addEventListener('pointermove', (e) => {
 });
 mainCanvas.addEventListener('pointerleave', () => { mousePos = null; drawOverlay(); });
 function endStroke() {
+  let changed = false;
   if (isDrawing) {
     isDrawing = false; strokeSnapshot = null;
     blurredCache = null; sharpenedCache = null; cacheFor = null;
-    pushHistory();
+    changed = true;
   }
-  if (dragLayer) { dragLayer = null; pushHistory(); }
+  if (dragLayer) { dragLayer = null; changed = true; }
+  strokeTarget = null;
   cropStart = null;
+  if (changed) pushHistory();
 }
 mainCanvas.addEventListener('pointerup', endStroke);
 mainCanvas.addEventListener('pointercancel', endStroke);
@@ -1192,13 +1392,29 @@ btnOriginal.addEventListener('pointerdown', (e) => { e.preventDefault(); showOri
 btnOriginal.addEventListener('contextmenu', (e) => e.preventDefault());
 
 /* ---------- بستن برنامه: اگر تغییر ذخیره‌نشده هست، اول بپرس ---------- */
-$('btnSaveYes').onclick = async () => { $('saveModal').hidden = true; const ok = await saveQuick(); if (ok) closeAppWindow(); };
+$('btnSaveYes').onclick = async () => {
+  $('saveModal').hidden = true;
+  const ok = await saveQuick();
+  if (ok) closeAppWindow(); else closingInProgress = false; // ذخیره لغو/شکست خورد → کاربر گیر نکند
+};
 $('btnSaveNo').onclick = () => { $('saveModal').hidden = true; closeAppWindow(); };
-$('btnSaveCancel').onclick = () => { $('saveModal').hidden = true; };
-try {
-  const tev = window.__TAURI__ && window.__TAURI__.event;
-  if (tev && typeof tev.listen === 'function') tev.listen('close-requested', requestClose);
-} catch (e) { /* در مرورگر معمولی رویداد بستن وجود ندارد */ }
+$('btnSaveCancel').onclick = () => { $('saveModal').hidden = true; closingInProgress = false; };
+$('btnDiscardYes').onclick = () => resolveDiscard(true);
+$('btnDiscardNo').onclick = () => resolveDiscard(false);
+// شنوندهٔ رویداد بستن — فقط یک بار در شروع برنامه ثبت می‌شود
+function setupCloseListener() {
+  if (!tauriReady) return;
+  try {
+    const tev = window.__TAURI__ && window.__TAURI__.event;
+    if (tev && typeof tev.listen === 'function') {
+      Promise.resolve(tev.listen('close-requested', () => { requestClose(); }))
+        .catch(() => { tauriInvoke('set_close_guard', { enabled: false }).catch(() => {}); });
+      return;
+    }
+  } catch (e) { /* ادامه به حالت بدون گارد */ }
+  // اگر event.listen در دسترس نبود، پنجره را پشت prevent_close گیر نده
+  tauriInvoke('set_close_guard', { enabled: false }).catch(() => {});
+}
 
 /* ---------- پنجره درباره برنامه ---------- */
 function openAbout() { $('aboutModal').hidden = false; }
@@ -1209,7 +1425,6 @@ $('btnLang').onclick = showLangPicker;
 $('langFa').onclick = () => applyLanguage('fa');
 $('langEn').onclick = () => applyLanguage('en');
 $('aboutModal').addEventListener('click', (e) => { if (e.target === $('aboutModal')) closeAbout(); });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeAbout(); $('saveModal').hidden = true; } });
 
 /* ---------- اتصال دکمه‌ها ---------- */
 $('btnOpen').onclick = openImage;
@@ -1218,9 +1433,17 @@ $('btnSaveAs').onclick = saveAs;
 $('btnUndo').onclick = undo;
 $('btnRedo').onclick = redo;
 $('btnReset').onclick = async () => {
-  if (!history.length) return;
-  hIndex = 0; await restoreSnapshot(history[0]); updateUndoButtons();
-  resetAdjustSliders(); setMsg(t('msgBackOriginal'));
+  if (!hasImage || !originalImg) return;
+  // از عکس اصلیِ ذخیره‌شده برمی‌گردانیم (نه history[0] که بعد از ۲۵ قدم عوض می‌شود)
+  work.width = originalImg.width; work.height = originalImg.height;
+  wctx.clearRect(0, 0, work.width, work.height);
+  wctx.drawImage(originalImg, 0, 0);
+  layers = []; activeLayerId = 'base'; strokeTarget = null;
+  clearPreviewFilter();
+  resetAdjustSliders();
+  renderLayersList();
+  pushHistory(); setZoom(0, true); render();
+  setMsg(t('msgBackOriginal'));
 };
 $('zoomIn').onclick = () => setZoom(zoom * 1.25);
 $('zoomOut').onclick = () => setZoom(zoom / 1.25);
@@ -1264,6 +1487,10 @@ $('layerOpacity').oninput = (e) => {
   const l = layers.find(x => x.id === activeLayerId);
   if (l) { l.opacity = e.target.value / 100; render(); }
 };
+$('layerOpacity').onchange = () => {
+  const l = layers.find(x => x.id === activeLayerId);
+  if (l) pushHistory(); // تغییر شفافیت هم Undo دارد و هم dirty می‌شود
+};
 $('btnBatch').onclick = batchResize;
 $('textInput').addEventListener('input', drawOverlay);
 $('textSize').addEventListener('input', drawOverlay);
@@ -1273,10 +1500,13 @@ $('textColor').addEventListener('input', drawOverlay);
 $('fileInput').onchange = async (e) => {
   const f = e.target.files && e.target.files[0];
   if (!f) return;
-  const dataUrl = await new Promise((res, rej) => {
-    const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f);
-  });
-  await loadFromDataURL(dataUrl, f.name);
+  if (!(await confirmDiscardIfDirty())) { e.target.value = ''; return; }
+  try {
+    const dataUrl = await new Promise((res, rej) => {
+      const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f);
+    });
+    await loadFromDataURL(dataUrl, f.name, null);
+  } catch (err) { setMsg(t('msgOpenErr') + errText(err)); }
   e.target.value = '';
 };
 $('layerInput').onchange = async (e) => {
@@ -1296,20 +1526,85 @@ $('layerInput').onchange = async (e) => {
   e.target.value = '';
 };
 ['dragover', 'dragenter'].forEach(ev => canvasWrap.addEventListener(ev, (e) => { e.preventDefault(); }));
+// رها کردن در پیش‌نمایش مرورگر (HTML5) — در Tauri رویداد نیتیو جداگانه هندل می‌شود
 canvasWrap.addEventListener('drop', async (e) => {
   e.preventDefault();
+  if (dropBusy) return;
   const f = e.dataTransfer.files && e.dataTransfer.files[0];
   if (!f || !f.type.startsWith('image/')) { setMsg(t('msgDropImage')); return; }
-  const dataUrl = await new Promise((res, rej) => {
-    const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f);
-  });
-  await loadFromDataURL(dataUrl, f.name);
+  if (!(await confirmDiscardIfDirty())) return;
+  dropBusy = true;
+  try {
+    const dataUrl = await new Promise((res, rej) => {
+      const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f);
+    });
+    await loadFromDataURL(dataUrl, f.name, null);
+  } catch (err) { setMsg(t('msgOpenErr') + errText(err)); }
+  finally { dropBusy = false; }
 });
+// Drag & Drop نیتیو Tauri (ویندوز/مک): مسیرهای دیسک با onDragDropEvent
+function setupTauriDragDrop() {
+  if (!tauriReady) return;
+  try {
+    const wv = window.__TAURI__ && window.__TAURI__.webview;
+    if (!wv || typeof wv.getCurrentWebview !== 'function') return;
+    const current = wv.getCurrentWebview();
+    if (!current || typeof current.onDragDropEvent !== 'function') return;
+    Promise.resolve(current.onDragDropEvent((event) => {
+      const payload = event && event.payload ? event.payload : event;
+      if (!payload || !payload.type) return;
+      if (payload.type === 'enter' || payload.type === 'over') {
+        canvasWrap.classList.add('drop-hover');
+      } else if (payload.type === 'leave') {
+        canvasWrap.classList.remove('drop-hover');
+      } else if (payload.type === 'drop') {
+        canvasWrap.classList.remove('drop-hover');
+        handleDroppedPaths(payload.paths);
+      }
+    })).catch(() => {});
+  } catch (e) { /* در نبود API، همان HTML5 کار می‌کند */ }
+}
+async function handleDroppedPaths(paths) {
+  if (dropBusy) return;
+  if (!Array.isArray(paths) || !paths.length) { setMsg(t('msgDropImage')); return; }
+  // فقط مسیرهای دارای پسوند عکس پشتیبانی‌شده؛ پوشه‌ها و فایل‌های دیگر نادیده گرفته می‌شوند
+  const candidates = paths.filter(p => SAVE_EXTS.includes(extOfName(pathBaseName(p))));
+  if (!candidates.length) { setMsg(t('msgDropUnsupported')); return; }
+  dropBusy = true;
+  try {
+    if (!(await confirmDiscardIfDirty())) return;
+    let opened = false, lastErr = '';
+    for (const candidate of candidates) {
+      try {
+        const dataUrl = await tauriInvoke('read_image_as_data_url', { path: candidate });
+        await loadFromDataURL(dataUrl, pathBaseName(candidate), candidate);
+        opened = true;
+        break; // فقط اولین عکس معتبر باز می‌شود
+      } catch (err) { lastErr = errText(err); } // مثلاً پوشه هم‌نام یا فایل خراب → بعدی
+    }
+    if (!opened) setMsg(t('msgDropFailed') + lastErr);
+  } finally {
+    dropBusy = false;
+  }
+}
 document.addEventListener('keydown', (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
-  else if ((e.ctrlKey && e.key.toLowerCase() === 'y') || (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'z')) { e.preventDefault(); redo(); }
-  else if (e.ctrlKey && e.key.toLowerCase() === 'o') { e.preventDefault(); openImage(); }
-  else if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); saveQuick(); }
+  // Escape همه‌جا کار می‌کند (بستن پنجره‌ها)
+  if (e.key === 'Escape') {
+    closeAbout();
+    if (!$('saveModal').hidden) { $('saveModal').hidden = true; closingInProgress = false; }
+    if (!$('discardModal').hidden) resolveDiscard(false);
+    return;
+  }
+  // وقتی داخل فیلد متنی/عددی/انتخابی هستیم، میان‌برهای ویرایشگر را اجرا نکن
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (e.isComposing) return;
+  const ctrl = e.ctrlKey || e.metaKey;
+  // از e.code استفاده می‌کنیم تا روی چیدمان فارسی هم کار کند
+  if (ctrl && e.code === 'KeyZ' && !e.shiftKey) { e.preventDefault(); undo(); }
+  else if (ctrl && (e.code === 'KeyY' || (e.shiftKey && e.code === 'KeyZ'))) { e.preventDefault(); redo(); }
+  else if (ctrl && e.code === 'KeyO') { e.preventDefault(); openImage(); }
+  else if (ctrl && e.code === 'KeyS') { e.preventDefault(); saveQuick(); }
   else if (e.key === '+' || e.key === '=') setZoom(zoom * 1.2);
   else if (e.key === '-') setZoom(zoom / 1.2);
   else if (e.key === 'Enter' && currentTool === 'text') applyTextLayer();
@@ -1321,6 +1616,8 @@ document.addEventListener('keydown', (e) => {
   updateAdjustLabels();
   updateUndoButtons();
   renderLayersList();
+  setupCloseListener();   // یک بار: شنوندهٔ close-requested یا خاموش کردن گارد
+  setupTauriDragDrop();   // یک بار: ثبت رویداد Drag & Drop نیتیو Tauri
   try {
     const info = await tauriInvoke('get_app_info', {});
     $('statusEngine').textContent = 'موتور: ' + info.engine + ' • نسخه ' + info.version;
